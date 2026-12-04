@@ -20,7 +20,7 @@ package CSF2::Ruleset;
 
 use strict;
 use warnings;
-use CSF2::IP qw(parse);
+use CSF2::IP qw(parse remove_overlaps);
 
 our $TABLE = 'inet csf';
 
@@ -126,12 +126,12 @@ sub build {
     }
 
     my %inline = (
-        csf_allow4  => _elements($state->{allow4}),
-        csf_allow6  => _elements($state->{allow6}),
-        csf_deny4   => _elements($state->{deny4}),
-        csf_deny6   => _elements($state->{deny6}),
-        csf_abuse4  => _elements($state->{abuse4}),
-        csf_abuse6  => _elements($state->{abuse6}),
+        csf_allow4  => _elements([ remove_overlaps($state->{allow4} || []) ]),
+        csf_allow6  => _elements([ remove_overlaps($state->{allow6} || []) ]),
+        csf_deny4   => _elements([ remove_overlaps($state->{deny4} || []) ]),
+        csf_deny6   => _elements([ remove_overlaps($state->{deny6} || []) ]),
+        csf_abuse4  => _elements([ remove_overlaps($state->{abuse4} || []) ]),
+        csf_abuse6  => _elements([ remove_overlaps($state->{abuse6} || []) ]),
         csf_temp4   => _timeout_elements(\@t_deny4),
         csf_temp6   => _timeout_elements(\@t_deny6),
         csf_tallow4 => _timeout_elements(\@t_allow4),
@@ -150,7 +150,18 @@ sub build {
     push @out, "table $TABLE {";
 
     # --- sets ---
-    for my $s (@SETS) {
+    # CrowdSec sets exist only while the integration is on
+    my @cs_sets = $config->{CROWDSEC_ENABLE} ? (
+        [ 'csf_cs4',    'ipv4_addr', 'timeout'  ], [ 'csf_cs6',    'ipv6_addr', 'timeout'  ],
+        [ 'csf_csnet4', 'ipv4_addr', 'interval' ], [ 'csf_csnet6', 'ipv6_addr', 'interval' ],
+    ) : ();
+    if (@cs_sets) {
+        $inline{csf_cs4}    = _timeout_elements($state->{cs4});
+        $inline{csf_cs6}    = _timeout_elements($state->{cs6});
+        $inline{csf_csnet4} = _elements($state->{csnet4});
+        $inline{csf_csnet6} = _elements($state->{csnet6});
+    }
+    for my $s (@SETS, @cs_sets) {
         my ($name, $type, $flags) = @$s;
         next if $type eq 'ipv6_addr' && !$ipv6;
         push @out, "\tset $name {";
@@ -162,6 +173,24 @@ sub build {
         push @out, "\t}";
     }
     push @out, "";
+
+    # --- IPv6 fragments (CVE-2026-139281) ---
+    # A flaw in the kernel's IPv6 fragment reassembly lets crafted fragments get
+    # past connection-tracking firewall rules. Priority -450 runs before the
+    # reassembly (-400), so fragments addressed to this server never reach it.
+    my $frag = exists $config->{IPV6_FRAG_DROP} ? $config->{IPV6_FRAG_DROP} : 1;
+    if ($frag) {
+        push @out, "\tchain frag6 {";
+        push @out, "\t\ttype filter hook prerouting priority -450; policy accept;";
+        push @out, "\t\tiif \"lo\" accept";
+        if ($ipv6) {
+            push @out, "\t\tip6 saddr \@csf_allow6 accept";
+            push @out, "\t\tip6 saddr \@csf_tallow6 accept";
+        }
+        push @out, "\t\tmeta nfproto ipv6 fib daddr type local exthdr frag exists counter drop comment \"csf-ipv6-frag\"";
+        push @out, "\t}";
+        push @out, "";
+    }
 
     # --- input chain ---
     push @out, "\tchain input {";
@@ -187,6 +216,17 @@ sub build {
         push @out, "\t\tip6 saddr \@csf_temp6 ${dl}drop";
         push @out, "\t\tip6 saddr \@csf_deny6 ${dl}drop";
         push @out, "\t\tip6 saddr \@csf_abuse6 ${dl}drop";
+    }
+
+    # CrowdSec decisions
+    if ($config->{CROWDSEC_ENABLE}) {
+        my $cl = $drop_log ? "log prefix \"csf-crowdsec: \" " : q{};
+        push @out, "\t\tip saddr \@csf_cs4 ${cl}drop";
+        push @out, "\t\tip saddr \@csf_csnet4 ${cl}drop";
+        if ($ipv6) {
+            push @out, "\t\tip6 saddr \@csf_cs6 ${cl}drop";
+            push @out, "\t\tip6 saddr \@csf_csnet6 ${cl}drop";
+        }
     }
 
     # threat-intelligence inbound blocking (high + botnet + attackers).

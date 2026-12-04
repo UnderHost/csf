@@ -62,20 +62,20 @@ banner
 # Minimal images ship only part of Perl (Debian/Ubuntu "perl-base", EL
 # "perl-interpreter"), so the core modules CSF uses may be missing. Install
 # the full "perl" package and nftables when needed (CSF_NO_DEPS=1 skips this).
-PERL_MODS="Digest::SHA Test::More FindBin File::Temp File::Path File::Copy File::Find Fcntl POSIX Socket Time::Local MIME::Base64 IPC::Open3 IO::Select IO::Socket::INET IO::Uncompress::Unzip"
+PERL_MODS="Digest::SHA Test::More FindBin File::Temp File::Path File::Copy File::Find Fcntl POSIX Socket Time::Local MIME::Base64 IPC::Open3 IO::Select IO::Socket::INET IO::Uncompress::Unzip JSON::PP"
 deps_ok() {
-    command -v nft >/dev/null 2>&1 && command -v perl >/dev/null 2>&1 \
+    command -v nft >/dev/null 2>&1 && command -v perl >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1 \
         && perl -e 'for (@ARGV) { eval "require $_; 1" or exit 1 }' $PERL_MODS 2>/dev/null
 }
 if ! deps_ok && [ "${CSF_NO_DEPS:-0}" != "1" ]; then
     log "Installing missing dependencies (perl core modules, nftables)"
     if command -v apt-get >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -q perl nftables >/dev/null 2>&1 \
-            || { apt-get update -q >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q perl nftables >/dev/null 2>&1; }
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q perl nftables openssl >/dev/null 2>&1 \
+            || { apt-get update -q >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q perl nftables openssl >/dev/null 2>&1; }
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y -q perl nftables >/dev/null 2>&1
+        dnf install -y -q perl nftables openssl >/dev/null 2>&1
     elif command -v yum >/dev/null 2>&1; then
-        yum install -y -q perl nftables >/dev/null 2>&1
+        yum install -y -q perl nftables openssl >/dev/null 2>&1
     fi
 fi
 # SELinux (EL8/CloudLinux 8): copied files can keep a generic label (default_t);
@@ -83,6 +83,7 @@ fi
 relabel() { command -v restorecon >/dev/null 2>&1 && restorecon -RF "$@" >/dev/null 2>&1; return 0; }
 if ! deps_ok; then
     command -v nft >/dev/null 2>&1 || err "nftables (nft) is missing"
+    command -v openssl >/dev/null 2>&1 || err "openssl is missing (used to verify update signatures)"
     for _m in $PERL_MODS; do perl -e "require $_m" 2>/dev/null || err "Perl module $_m is missing"; done
     echo "FAILED: install the full perl package and nftables (apt-get install -y perl nftables / dnf install -y perl nftables), then run install.sh again"
     exit 1
@@ -149,7 +150,7 @@ if [ "$LEGACY" = "1" ]; then
     log "Removing legacy CSF (services, plugin, ipset, binaries)"
     sh "$HERE/scripts/remove-legacy-csf.sh"
 else
-    log "No legacy CSF detected - fresh install"
+    [ -e "$ETC/csf.conf" ] || log "No legacy CSF detected - fresh install"
     if [ ! -e "$ETC/csf.conf" ]; then
         install -m 0600 "$HERE/etc/csf.conf" "$ETC/csf.conf"
         install -m 0644 "$HERE/etc/csf.logfiles" "$ETC/csf.logfiles"
@@ -157,6 +158,23 @@ else
         touch "$ETC/csf.allow" "$ETC/csf.deny"
         FRESH_CONFIG=1
     fi
+fi
+
+# Upgrades keep the admin's csf.conf; append the settings that are new in this
+# release (with their explanations) so they are visible and editable.
+add_setting_block() {   # add_setting_block KEY - copy KEY's block from the template
+    grep -qE "^[[:space:]]*$1[[:space:]]*=" "$ETC/csf.conf" 2>/dev/null && return 0
+    awk -v key="$1" '
+        /^# -----/ { if (!incom) { block = ""; incom = 1 } else { incom = 0 } block = block $0 ORS; next }
+        /^[[:space:]]*$/ { if (found) exit; block = ""; incom = 0; next }
+        { block = block $0 ORS; if ($0 ~ "^" key "[[:space:]]*=") found = 1 }
+        END { if (found) printf "%s%s", ORS, block }
+    ' "$HERE/etc/csf.conf" >> "$ETC/csf.conf"
+}
+CS_NEW=0
+if [ -e "$ETC/csf.conf" ]; then
+    grep -qE '^CROWDSEC_ENABLE' "$ETC/csf.conf" 2>/dev/null || CS_NEW=1
+    for _k in IPV6_FRAG_DROP WEB_BLOCK CROWDSEC_ENABLE; do add_setting_block "$_k"; done
 fi
 
 # On a genuinely fresh config, auto-configure ports for THIS cPanel server:
@@ -313,6 +331,21 @@ CRON
     log "Upload-scanning cron installed (/etc/cron.d/csf-scan; turn on with: csf --scan-setup)"
 fi
 
+# 5c) 2.4: CrowdSec decisions + web blocking are refreshed every minute (the
+#     command does nothing while both are off).
+if [ -d /etc/cron.d ]; then
+    cat > /etc/cron.d/csf-sync <<'CRON'
+# CSF 2.4 - CrowdSec decisions + web blocking (no-op while both are off)
+* * * * * root /usr/local/csf/bin/csf2 --sync >/dev/null 2>&1
+CRON
+fi
+#     CrowdSec already on this server: connect it once. A server where someone
+#     has already set CROWDSEC_ENABLE is left alone.
+if command -v cscli >/dev/null 2>&1 && { [ "${FRESH_CONFIG:-0}" = "1" ] || [ "${CS_NEW:-0}" = "1" ]; }; then
+    log "CrowdSec detected - connecting the firewall to it"
+    "$PREFIX/bin/csf2" --crowdsec-enable || warn "CrowdSec was not connected (later: csf --crowdsec-enable)"
+fi
+
 # 6) load the ruleset. `csf2 -r` honors TESTING: it validates + lockout-guards
 #    always, and APPLIES only when TESTING=0. This closes the window where the
 #    legacy firewall is gone but the new one is not yet loaded.
@@ -355,7 +388,7 @@ box "$C_GREEN" \
     "Mode: $MODE"
 
 cat <<EOF
-    Legacy CSF migrated: $( [ "$LEGACY" = 1 ] && echo yes || echo "n/a (fresh install)" )
+    Legacy CSF migrated: $( [ "$LEGACY" = 1 ] && echo yes || echo "n/a (no legacy CSF here)" )
     Config: $ETC/csf.conf   -   Migration report: $ETC/migration-report.txt
 
     Next:

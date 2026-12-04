@@ -2,6 +2,16 @@
 
 All notable changes to CSF - Core Shield Firewall. Dates are release dates (UTC).
 
+## 2.4.0 - 2026-12-04 · Blocking behind proxies, signed updates and fixes - please update
+
+- **Fixed: threat feeds could silently stop updating.** A published feed can contain addresses of the wrong family or overlapping ranges. nftables then refused the whole set and the update hung until it timed out, so the feeds stayed old. Both are now cleaned before loading, a refused set is reported, and a large nftables error can no longer hang CSF. Check `csf --ti-status` after updating.
+- **Fixed: a block inside another block broke firewall reloads.** With an address or range in the deny or allow list that sat inside a wider range, `csf -r` was refused. Overlapping entries now load correctly.
+- **Security: self-update no longer passes the manifest's download address to a shell.** In 2.3.x a tampered release manifest could run a command on the server.
+- **Signed updates.** Every release is now signed, and `csf --self-update` refuses a package whose signature does not match. The update from 2.3.x to 2.4.0 is still checked by SHA-256 only; signatures are enforced from 2.4.0 onward.
+- **IPv6 fragment protection (on by default).** Works around the Linux kernel flaw CVE-2026-139281 by dropping IPv6 fragments addressed to the server. Fragmented IPv6 replies to the server's own requests (for example some very large DNS answers) are dropped too. Set `IPV6_FRAG_DROP = "0"` to turn it off.
+- **Blocking behind Cloudflare or another proxy (optional).** The firewall only sees the proxy, so blocked visitors could still reach websites. `csf --web-block-enable` also refuses your blocked addresses in nginx, or in Apache with ModSecurity. Your web server must already be set to read the visitor's real address. LiteSpeed, and Apache without ModSecurity, are not supported, and rules a website sets for itself can take priority.
+- **CrowdSec integration (optional).** `csf --crowdsec-enable` loads the ban decisions of a local CrowdSec installation into separate firewall sets. Your allow list always wins. Tested with CrowdSec 1.8.2.
+
 ## 2.3.2 - 2026-11-06 · Security update - please update
 
 - **Critical: the firewall interface could run a script from an uploaded file name.** The comment the malware scanner writes for a blocked uploader includes the file name, and the allow, deny and temporary lists showed comments without escaping them. A crafted file name could run a script in the administrator's interface (inside WHM on cPanel). Comments are now escaped, and the scanner removes markup from file names before storing them.

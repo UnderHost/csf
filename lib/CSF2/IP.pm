@@ -18,9 +18,10 @@ use warnings;
 use Socket qw(inet_pton inet_ntop AF_INET AF_INET6);
 use Exporter qw(import);
 
+
 our @EXPORT_OK = qw(
     checkip family normalize is_ip is_cidr checkcidr parse
-    nft_family set_suffix split_ip_spec ip_in_cidr ip_in_any
+    nft_family set_suffix split_ip_spec ip_in_cidr ip_in_any remove_overlaps
 );
 
 ###############################################################################
@@ -191,6 +192,33 @@ sub split_ip_spec {
     my ($first, $rest) = split /\s+/, $str, 2;
     $rest = q{} unless defined $rest;
     return ($first, $rest);
+}
+
+###############################################################################
+# remove_overlaps(\@entries) -> @entries without those inside a wider range.
+# nftables interval sets reject overlapping elements ("conflicting intervals"),
+# and published feeds and deny lists do contain them. CIDRs either nest or are disjoint.
+sub remove_overlaps {
+    my ($entries) = @_;
+    my @r;
+    for my $e (@$entries) {
+        my ($addr, $len) = split m{/}, $e;
+        my $v6  = index($addr, ':') >= 0;
+        my $raw = inet_pton($v6 ? AF_INET6 : AF_INET, $addr) // next;
+        my $bits = 8 * length $raw;
+        $len = $bits unless defined $len;
+        my $mask = pack("B$bits", ('1' x $len) . ('0' x ($bits - $len)));
+        push @r, [ $raw & $mask, $raw | ~$mask, $len, $e ];
+    }
+    my @keep;
+    my $end = '';
+    for my $x (sort { $a->[0] cmp $b->[0] || $a->[2] <=> $b->[2] } @r) {
+        next if $end ne '' && length($end) == length($x->[0]) && $x->[0] le $end;
+        push @keep, $x->[3];
+        $end = $x->[1];
+    }
+    my %kept = map { $_ => 1 } @keep;
+    return grep { delete $kept{$_} } @$entries;   # in the order given
 }
 
 1;

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://shield.underhost.com/firewall/download/"><img alt="Version" src="https://img.shields.io/badge/version-2.3.2-31E873"></a>
+  <a href="https://shield.underhost.com/firewall/download/"><img alt="Version" src="https://img.shields.io/badge/version-2.4.0-31E873"></a>
   <a href="LICENSE"><img alt="License: GPL v3" src="https://img.shields.io/badge/license-GPL--3.0-4356F9"></a>
   <a href="https://github.com/UnderHost/csf/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/UnderHost/csf/actions/workflows/tests.yml/badge.svg"></a>
   <a href="https://shield.underhost.com/firewall/docs/"><img alt="Documentation" src="https://img.shields.io/badge/docs-shield.underhost.com-363D4D"></a>
@@ -49,7 +49,11 @@ maintained by [UnderHost](https://underhost.com).
 - **Security levels** - one-click Low / Medium / High / Attack mode presets.
 - **Cloudflare** - one-click allowlist of Cloudflare edge ranges.
 - **Self-test** - `csf --selftest` checks that the firewall, LFD and scanner really protect the server.
-- **One-click updates** - verified (SHA-256) in-place updates from the release channel.
+- **Blocking behind a proxy** - optionally also refuse blocked visitors in nginx, or Apache with
+  ModSecurity, when sites sit behind Cloudflare or another proxy (`csf --web-block-enable`).
+- **CrowdSec** - optionally enforce a local CrowdSec installation's ban decisions in separate sets.
+- **IPv6 fragment protection** - drops IPv6 fragments to the server (workaround for CVE-2026-139281).
+- **One-click updates** - signed releases, verified (SHA-256 and signature) in-place updates.
 - **Migration** - installs over legacy ConfigServer CSF v15 and the cPanel-maintained CSF,
   migrating your configuration and lists.
 
@@ -89,12 +93,12 @@ adds any missing core modules and nftables itself). Run as root.
 
 ```sh
 # download + verify the checksum
-curl -fSLO https://shield.underhost.com/firewall/download/csf-2.3.2.tar.gz
-curl -fSLO https://shield.underhost.com/firewall/download/csf-2.3.2.tar.gz.sha256
-sha256sum -c csf-2.3.2.tar.gz.sha256
+curl -fSLO https://shield.underhost.com/firewall/download/csf-2.4.0.tar.gz
+curl -fSLO https://shield.underhost.com/firewall/download/csf-2.4.0.tar.gz.sha256
+sha256sum -c csf-2.4.0.tar.gz.sha256
 
 # install: detects cPanel, CloudPanel or no panel and sets the ports
-tar xzf csf-2.3.2.tar.gz
+tar xzf csf-2.4.0.tar.gz
 cd csf2 && sh install.sh
 ```
 

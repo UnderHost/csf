@@ -101,4 +101,16 @@ ok($outchain && index($outchain, 'ip daddr @csf_ti_botnet4 drop') >= 0
    && index($outchain, 'ip daddr @csf_ti_botnet4 drop') < index($outchain, 'ct state established,related accept'),
    'outbound TI drop precedes established-accept in the output chain');
 
+
+# --- 2.4: IPv6 fragment protection ---
+like($s, qr/chain frag6 \{\s+type filter hook prerouting priority -450; policy accept;/, 'fragment chain runs before reassembly');
+like($s, qr/fib daddr type local exthdr frag exists counter drop/, 'IPv6 fragments to this server are dropped');
+unlike(CSF2::Ruleset::build({ %$config, IPV6_FRAG_DROP => 0 }, $state), qr/frag6/, 'IPV6_FRAG_DROP=0 turns it off');
+
+{
+    my $o = CSF2::Ruleset::build({}, { deny4 => [qw(203.0.113.16/28 203.0.113.0/24 203.0.113.7 198.51.100.4)] });
+    my ($els) = $o =~ /set csf_deny4 \{.*?elements = \{ (.*?) \}/s;
+    is($els, '203.0.113.0/24, 198.51.100.4', 'entries inside a wider deny range are left out of the set');
+}
+
 done_testing();

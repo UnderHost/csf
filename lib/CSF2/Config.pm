@@ -49,6 +49,19 @@ our %DEFAULTS = (
     # sets. Master switch; individual feeds toggle via TI_<FEEDID> = 0|1.
     TI_ENABLE      => 0,
 
+    # 2.4: drop IPv6 fragments before reassembly (kernel flaw CVE-2026-139281).
+    IPV6_FRAG_DROP => 1,
+
+    # 2.4: also refuse blocked addresses in nginx/Apache (sites behind a proxy).
+    WEB_BLOCK            => 0,
+    WEB_BLOCK_MAX        => 5000,
+    WEB_BLOCK_MIN_RELOAD => 60,
+
+    # 2.4: load CrowdSec ban decisions into their own nftables sets.
+    CROWDSEC_ENABLE  => 0,
+    CROWDSEC_ORIGINS => 'local',          # local | all (community + lists)
+    CROWDSEC_URL     => '',               # empty: from CrowdSec's own settings
+
     # Malicious upload scanning (CSF2::Scanner). Off until `csf --scan-setup`.
     SCAN_ENABLE          => 0,
     SCAN_ACTION          => 'quarantine',   # quarantine | alert

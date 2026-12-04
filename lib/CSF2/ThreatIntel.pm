@@ -20,7 +20,7 @@ package CSF2::ThreatIntel;
 
 use strict;
 use warnings;
-use CSF2::IP qw(parse);
+use CSF2::IP qw(parse remove_overlaps);
 
 # Category -> nftables sets + policy (used by the ruleset builder).
 our %CATEGORY = (
@@ -133,20 +133,27 @@ sub update {
             push @report, { id=>$f->{id}, ok=>0, count=>0, error=>'download failed' };
             next;
         }
-        my $entries = parse_feed($content, $f->{format});
+        # some feeds mix address families; one foreign entry fails a whole set
+        my @entries = grep { parse($_)->{set} == $f->{family} } @{ parse_feed($content, $f->{format}) };
         my $cat = $CATEGORY{ $f->{category} };
         my $set = $f->{family} == 6 ? $cat->{set6} : $cat->{set4};
-        $bucket{$set}{$_} = 1 for @$entries;
-        push @report, { id=>$f->{id}, ok=>1, count=>scalar(@$entries), set=>$set };
+        $bucket{$set}{$_} = 1 for @entries;
+        push @report, { id=>$f->{id}, ok=>1, count=>scalar(@entries), set=>$set };
     }
 
     # load each affected set atomically (flush + add)
     my %loaded;
     if ($nft) {
         for my $set (sort keys %bucket) {
-            my @e = sort keys %{ $bucket{$set} };
+            my @e = remove_overlaps([ sort keys %{ $bucket{$set} } ]);
             my ($ok) = $nft->load_set($set, \@e);
             $loaded{$set} = { ok=>$ok, count=>scalar(@e) };
+            next if $ok;
+            for my $r (@report) {
+                next unless ($r->{set} // '') eq $set;
+                $r->{ok} = 0;
+                $r->{error} = 'nftables refused the set';
+            }
         }
         # empty out any TI set that had no enabled feed this run
         for my $set (all_sets()) {

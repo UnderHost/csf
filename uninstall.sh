@@ -21,6 +21,7 @@ echo "==> Uninstalling CSF 2.0"
 
 # 1) remove the nftables table (no stale rules left behind)
 if [ -x "$PREFIX/bin/csf2" ]; then
+    "$PREFIX/bin/csf2" --web-block-disable >/dev/null 2>&1 || true
     "$PREFIX/bin/csf2" --initdown >/dev/null 2>&1 || true
 elif command -v nft >/dev/null 2>&1; then
     nft delete table inet csf 2>/dev/null || true
@@ -38,7 +39,7 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl stop    csf.service lfd.service csf2-ui.service >/dev/null 2>&1 || true
     systemctl disable csf.service lfd.service csf2-ui.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/csf.service /etc/systemd/system/lfd.service \
-          /etc/systemd/system/csf2-ui.service /etc/cron.d/csf-ti /etc/cron.d/csf-scan
+          /etc/systemd/system/csf2-ui.service /etc/cron.d/csf-ti /etc/cron.d/csf-scan /etc/cron.d/csf-sync
     systemctl daemon-reload
 fi
 

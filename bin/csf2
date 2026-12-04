@@ -71,6 +71,11 @@ sub parse_ttl {
 
 my $rc = 0;
 
+# a manual change to the lists also reaches the web server at once
+my %LIST_CMD = map { $_ => 1 } qw(--add -a --addrm -ar --deny -d --denyrm -dr
+    --tempdeny -td --tempallow -ta --temprm -tr --tempf -tf);
+END { web_sync(1) if $cfg{WEB_BLOCK} && defined $cmd && $LIST_CMD{$cmd} && !$ENV{CSF2_DRYRUN} }
+
 if ($cmd eq '--add' or $cmd eq '-a') {
     my ($ok, $msg) = $eng->allow($ip, $rest);
     print "$msg\n"; $rc = $ok ? 0 : 1;
@@ -251,6 +256,28 @@ elsif ($cmd eq '--selftest') {
               : $tbl ? 'ruleset loaded' . ($svc{csf}{boot} ? '; loads at boot' : '; NOT enabled at boot - systemctl enable csf.service')
               : $svc{csf}{state}];
     my $enf = $config->is_enforcing;
+    if ($nftok && $tbl) {
+        my $on = !exists $cfg{IPV6_FRAG_DROP} || $cfg{IPV6_FRAG_DROP};
+        my $chain = `$nftbin list chain inet csf frag6 2>/dev/null`;
+        push @r, ['IPv6 fragment protection', $chain =~ /frag exists/ ? 'PASS' : 'WARN',
+                  $chain =~ /frag exists/ ? 'IPv6 fragments are dropped before reassembly'
+                  : $on ? 'not loaded - run: csf -r (an old kernel may not support it)'
+                  : 'off (IPV6_FRAG_DROP="0")'];
+    }
+    if ($cfg{WEB_BLOCK}) {
+        require CSF2::WebBlock;
+        my $st = CSF2::WebBlock::status($var);
+        push @r, ['web blocking', $st->{ok} ? 'PASS' : 'WARN',
+                  $st->{time} ? "$st->{kind}: $st->{message}" : 'no run yet - csf --web-block-sync'];
+    }
+    if ($cfg{CROWDSEC_ENABLE}) {
+        require CSF2::CrowdSec;
+        my $st = CSF2::CrowdSec::status($var);
+        my $age = $st->{time} ? time - $st->{time} : -1;
+        push @r, ['CrowdSec', ($st->{ok} && $age >= 0 && $age < 600) ? 'PASS' : 'WARN',
+                  $st->{time} ? "$st->{count} decision(s), $st->{message}" . ($age >= 600 ? ' (stale: check /etc/cron.d/csf-sync)' : '')
+                  : 'no sync yet - csf --crowdsec-sync'];
+    }
     push @r, ['lfd.service',
               $svc{lfd}{active} ? ($svc{lfd}{boot} ? 'PASS' : 'WARN') : ($enf ? 'FAIL' : 'WARN'),
               $svc{lfd}{active}
@@ -336,10 +363,18 @@ elsif ($cmd eq '--self-update') {
 
     $w->(5, 'Checking for updates');
     my $json = `$curl -fsSL -H 'Cache-Control: no-cache' --max-time 20 "$url" 2>/dev/null` || '';
-    my ($ver) = $json =~ /"version"\s*:\s*"([^"]+)"/;
-    my ($dl)  = $json =~ /"download"\s*:\s*"([^"]+)"/;
-    my ($sum) = $json =~ /"value"\s*:\s*"([a-f0-9]{64})"/;
+    require JSON::PP;
+    require CSF2::Signature;
+    my $man = eval { JSON::PP->new->utf8->decode($json) };
+    $man = {} unless ref $man eq 'HASH';
+    my ($ver, $dl) = ($man->{version}, $man->{download});
+    my $sum = ref $man->{checksum}  eq 'HASH' ? $man->{checksum}{value}  : undef;
+    my $sig = ref $man->{signature} eq 'HASH' ? $man->{signature}{value} : undef;
     $fail->('could not read the update manifest') unless $ver && $dl;
+    # the manifest comes from the network: nothing in it may reach a shell
+    $fail->('invalid version in the manifest') unless $ver =~ /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/;
+    $fail->('invalid download address in the manifest')
+        unless $dl =~ m{^(?:https|file)://[A-Za-z0-9._~/?=&%\-:]+$};
 
     # semver compare with installed
     my @a = ($ver =~ /(\d+)/g); my @b = ($VERSION =~ /(\d+)/g); my $newer = 0;
@@ -357,9 +392,17 @@ elsif ($cmd eq '--self-update') {
     $w->(55, 'Verifying checksum');
     my $got = `sha256sum '$tmp/pkg.tgz' 2>/dev/null | awk '{print \$1}'`; chomp $got;
     if ($sum && $got ne $sum) { system("rm -rf '$tmp'"); $fail->('checksum mismatch - update aborted') }
+    # the checksum proves the download is intact; the signature proves who made it
+    $w->(60, 'Verifying signature');
+    my ($sok, $smsg) = CSF2::Signature::verify("$tmp/pkg.tgz", $sig);
+    unless ($sok) { system("rm -rf '$tmp'"); $fail->("$smsg - update aborted") }
     $w->(65, 'Extracting package');
     system("tar xzf '$tmp/pkg.tgz' -C '$tmp'") == 0 or $fail->('extract failed');
     $fail->('package layout unexpected') unless -f "$tmp/csf2/install.sh";
+    # a validly signed but older package must not be passed off as a newer one
+    my $inside = '';
+    if (open my $vf, '<', "$tmp/csf2/VERSION") { $inside = <$vf> // ''; close $vf; $inside =~ s/\s+//g }
+    unless ($inside eq $ver) { system("rm -rf '$tmp'"); $fail->('the package version does not match the manifest - update aborted') }
     $w->(78, "Installing v$ver");
     # Invoke via `sh` (script read as input) so it runs even if the extract dir
     # or /tmp is noexec, and regardless of the file's execute bit.
@@ -561,6 +604,90 @@ elsif ($cmd eq '--cf-disable') {
     CSF2::Config->save_keys("$etc/csf.conf", { CF_ENABLE => '0' });
     print "csf: $msg\n";
 }
+elsif ($cmd eq '--web-block-enable') {
+    require CSF2::WebBlock;
+    CSF2::Config->save_keys("$etc/csf.conf", { WEB_BLOCK => '1' });
+    $cfg{WEB_BLOCK} = 1;
+    my $r = web_sync(1);
+    if ($r->{ok}) { print "csf: web blocking is ON - $r->{message}\n"; install_sync_cron() }
+    else {
+        CSF2::Config->save_keys("$etc/csf.conf", { WEB_BLOCK => '0' });
+        $cfg{WEB_BLOCK} = 0;
+        print "*ERROR* web blocking not enabled: $r->{message}\n"; $rc = 1;
+    }
+}
+elsif ($cmd eq '--web-block-disable') {
+    require CSF2::WebBlock;
+    CSF2::Config->save_keys("$etc/csf.conf", { WEB_BLOCK => '0' });
+    $cfg{WEB_BLOCK} = 0;
+    CSF2::WebBlock->new(cfg => \%cfg, state => $state, etc => $etc, var => $var)->remove;
+    print "csf: web blocking is off; the web server rules were removed\n";
+}
+elsif ($cmd eq '--web-block-sync') {
+    if (!$cfg{WEB_BLOCK}) { print "csf: web blocking is off (csf --web-block-enable)\n" }
+    else {
+        my $r = web_sync(1);
+        print $r->{ok} ? "csf: $r->{message}\n" : "*ERROR* $r->{message}\n"; $rc = $r->{ok} ? 0 : 1;
+    }
+}
+elsif ($cmd eq '--web-block-status') {
+    require CSF2::WebBlock;
+    my $wb = CSF2::WebBlock->new(cfg => \%cfg, state => $state, etc => $etc, var => $var);
+    my $t = $wb->target;
+    my $st = CSF2::WebBlock::status($var);
+    print "CSF web blocking: " . ($cfg{WEB_BLOCK} ? 'ON' : 'off (csf --web-block-enable)') . "\n";
+    print "  web server : " . ($t->{kind} eq 'none' ? "none usable - $t->{why}" : "$t->{kind} ($t->{file})") . "\n";
+    print "  last run   : " . ($st->{time} ? scalar(localtime $st->{time}) . " - $st->{message}" : 'never') . "\n";
+}
+elsif ($cmd eq '--crowdsec-enable') {
+    require CSF2::CrowdSec;
+    my ($ok, $m) = CSF2::CrowdSec::register($etc);
+    if (!$ok) { print "*ERROR* $m\n"; $rc = 1 }
+    else {
+        CSF2::Config->save_keys("$etc/csf.conf", { CROWDSEC_ENABLE => '1' });
+        $cfg{CROWDSEC_ENABLE} = 1;
+        $config = CSF2::Config->loadconfig(file => "$etc/csf.conf");
+        $eng = CSF2::Engine->new(config => $config, state => $state, nft => $nft);
+        my $s = CSF2::CrowdSec::sync(cfg => \%cfg, etc => $etc, var => $var);   # fill the cache first
+        my $r = $eng->reload();
+        print "*ERROR* $r->{error}\n" unless $r->{ok};
+        install_sync_cron();
+        print "csf: CrowdSec integration is ON ($m)\n";
+        print $s->{ok} ? "     $s->{message}\n" : "*WARNING* $s->{message}\n";
+        print "     origins: " . ($cfg{CROWDSEC_ORIGINS} || 'local') . " (CROWDSEC_ORIGINS in csf.conf)\n";
+    }
+}
+elsif ($cmd eq '--crowdsec-disable') {
+    require CSF2::CrowdSec;
+    CSF2::Config->save_keys("$etc/csf.conf", { CROWDSEC_ENABLE => '0' });
+    $config = CSF2::Config->loadconfig(file => "$etc/csf.conf");
+    $eng = CSF2::Engine->new(config => $config, state => $state, nft => $nft);
+    my $r = $eng->reload();
+    unlink "$var/crowdsec.cache", "$var/crowdsec.status";
+    if ($r->{ok}) { print "csf: CrowdSec integration is off\n" } else { print "*ERROR* $r->{error}\n"; $rc = 1 }
+}
+elsif ($cmd eq '--crowdsec-sync') {
+    require CSF2::CrowdSec;
+    my $s = CSF2::CrowdSec::sync(cfg => \%cfg, etc => $etc, var => $var, nft => $nft);
+    print $s->{ok} ? "csf: $s->{message}\n" : "*ERROR* $s->{message}\n"; $rc = $s->{ok} ? 0 : 1;
+}
+elsif ($cmd eq '--crowdsec-status') {
+    require CSF2::CrowdSec;
+    my $st = CSF2::CrowdSec::status($var);
+    print "CSF CrowdSec integration: " . ($cfg{CROWDSEC_ENABLE} ? 'ON' : 'off (csf --crowdsec-enable)') . "\n";
+    print "  cscli      : " . (CSF2::CrowdSec::cscli() || 'not installed') . "\n";
+    print "  local API  : " . (CSF2::CrowdSec::lapi_url(\%cfg) || 'invalid CROWDSEC_URL') . "\n";
+    print "  origins    : " . ($cfg{CROWDSEC_ORIGINS} || 'local') . "\n";
+    print "  last sync  : " . ($st->{time} ? scalar(localtime $st->{time}) . " - $st->{count} decision(s), $st->{message}" : 'never') . "\n";
+}
+elsif ($cmd eq '--sync') {
+    # cron, every minute: both are no-ops while their feature is off
+    if ($cfg{CROWDSEC_ENABLE}) {
+        require CSF2::CrowdSec;
+        CSF2::CrowdSec::sync(cfg => \%cfg, etc => $etc, var => $var, nft => $nft);
+    }
+    web_sync(0) if $cfg{WEB_BLOCK};
+}
 elsif ($cmd eq '--cpanel-setup') {
     # auto-configure ports for this cPanel server (detect SSH + service ports)
     require CSF2::Cpanel;
@@ -694,6 +821,30 @@ exit $rc;
 # admin confirms in time. This is what makes --safe-reload safe on a remote box:
 # if the reload cut off the admin, they simply never run --confirm and the
 # previous working ruleset is restored automatically.
+# web_sync($force) - refresh the web server's copy of the block list
+sub web_sync {
+    my ($force) = @_;
+    return { ok => 1, message => 'web blocking is off' } unless $cfg{WEB_BLOCK};
+    require CSF2::WebBlock;
+    my @extra;
+    if ($cfg{CROWDSEC_ENABLE}) {
+        require CSF2::CrowdSec;
+        @extra = map { $_->{value} } @{ CSF2::CrowdSec::load_cache($var) };
+    }
+    local $?;      # called from END as well: keep the command's own exit code
+    return CSF2::WebBlock->new(cfg => \%cfg, state => $state, etc => $etc, var => $var)
+        ->sync(force => $force, extra => \@extra);
+}
+
+sub install_sync_cron {
+    return if -e '/etc/cron.d/csf-sync' || !-d '/etc/cron.d' || $ENV{CSF2_DRYRUN};
+    open my $c, '>', '/etc/cron.d/csf-sync' or return;
+    print {$c} "# CSF 2.4 - CrowdSec decisions + web blocking (no-op while both are off)\n",
+               "* * * * * root /usr/local/csf/bin/csf2 --sync >/dev/null 2>&1\n";
+    close $c;
+    chmod 0644, '/etc/cron.d/csf-sync';
+}
+
 # Scanning cron: every 5 minutes, signatures daily. Both are no-ops while SCAN_ENABLE=0.
 sub write_scan_cron {
     open my $c, '>', '/etc/cron.d/csf-scan' or return;
@@ -737,7 +888,7 @@ sub read_secret {
 
 sub print_help {
     print <<"HELP";
-CSF 2.0 - Core Shield Firewall - v$VERSION
+CSF - Core Shield Firewall - v$VERSION
 
 Usage: csf [option] [value]
 
@@ -766,8 +917,12 @@ Usage: csf [option] [value]
        --quarantine list|restore <id>|delete <id>  Manage quarantined files
        --cf-enable / --cf-update Allowlist all Cloudflare edge IP ranges
        --cf-disable              Remove Cloudflare ranges from the allow list
+       --web-block-enable        Also refuse blocked visitors in nginx/Apache (proxied sites)
+       --web-block-disable|-sync|-status
+       --crowdsec-enable         Block CrowdSec's decisions in the firewall
+       --crowdsec-disable|-sync|-status
        --self-update [--force]   Download + install the latest release from
-                                 shield.underhost.com (SHA-256 verified)
+                                 shield.underhost.com (signature + SHA-256 verified)
        --platform                Show the detected hosting platform
        --platform-setup [name]   Auto-configure ports (CloudPanel / generic)
        --ui-user add|passwd|del <name>, --ui-user list

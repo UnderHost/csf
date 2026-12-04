@@ -78,4 +78,25 @@ my $rep2 = CSF2::ThreatIntel::update(
 );
 is($rep2->{feeds}[0]{ok}, 0, 'failed download reported, not fatal');
 
+# --- foreign address family and overlapping ranges are removed (2.4.0) ---
+is_deeply([ CSF2::ThreatIntel::remove_overlaps([qw(10.1.2.3 10.0.0.0/8 10.1.0.0/16 11.0.0.0/24 11.0.1.0/24 11.0.0.7)]) ],
+          [qw(10.0.0.0/8 11.0.0.0/24 11.0.1.0/24)], 'IPv4 overlaps removed, neighbours kept');
+is_deeply([ CSF2::ThreatIntel::remove_overlaps([qw(2001:db8::1 2001:db8::/32 2001:db9::/48)]) ],
+          [qw(2001:db8::/32 2001:db9::/48)], 'IPv6 overlaps removed');
+my $rep3 = CSF2::ThreatIntel::update(
+    nft => CSF2::Nft->new(dry_run => 1, nft => '/usr/sbin/nft'), var => "$dir/var", cfg => { TI_ENABLE => 1 },
+    only => ['cins'], fetch => sub { return "5.5.5.5\n2001:db8::5\n" },
+);
+is($rep3->{feeds}[0]{count}, 1, 'IPv6 line in an IPv4 feed is left out');
+{
+    package RefusingNft;
+    sub load_set     { return (0, 'refused') }
+    sub table_exists { return 0 }
+}
+my $rep4 = CSF2::ThreatIntel::update(
+    nft => bless({}, 'RefusingNft'), var => "$dir/var", cfg => { TI_ENABLE => 1 },
+    only => ['cins'], fetch => sub { return "5.5.5.5\n" },
+);
+is($rep4->{feeds}[0]{ok}, 0, 'a set nftables refuses is reported as failed');
+
 done_testing();

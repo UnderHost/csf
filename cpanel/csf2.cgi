@@ -27,6 +27,8 @@ use CSF2::IP;
 use CSF2::Profiles;
 use CSF2::ThreatIntel;
 use CSF2::Cloudflare;
+use CSF2::WebBlock;
+use CSF2::CrowdSec;
 
 # cPanel's Perl module tree - needed to load Whostmgr::ACLS / Cpanel::Template so
 # the plugin can render inside the WHM chrome. The installer also rewrites this
@@ -118,6 +120,26 @@ if (my $a = $P{action}) {
     elsif ($a eq 'fw-restart'){ ($ok,$m)=fw_control('restart'); $active_tab='firewall'; }
     elsif ($a eq 'cf-enable') { ($ok,$m)=cf_toggle(1); %cfg = CSF2::Config->loadconfig(file=>"$etc/csf.conf")->config; $active_tab='firewall'; }
     elsif ($a eq 'cf-disable'){ ($ok,$m)=cf_toggle(0); %cfg = CSF2::Config->loadconfig(file=>"$etc/csf.conf")->config; $active_tab='firewall'; }
+    elsif ($a eq 'web-on' or $a eq 'web-off' or $a eq 'web-sync' or $a eq 'cs-on' or $a eq 'cs-off' or $a eq 'cs-sync') {
+        my %flag = ('web-on' => '--web-block-enable', 'web-off' => '--web-block-disable', 'web-sync' => '--web-block-sync',
+                    'cs-on' => '--crowdsec-enable', 'cs-off' => '--crowdsec-disable', 'cs-sync' => '--crowdsec-sync');
+        my $bin = csf_bin();
+        my $out = op_run("csf $flag{$a}", "$bin $flag{$a}");
+        $ok = ($out =~ /\*ERROR\*/) ? 0 : 1;
+        $m = $out =~ /\*ERROR\* (.*)/ ? $1 : (split /\n/, $out)[0];
+        %cfg = CSF2::Config->loadconfig(file=>"$etc/csf.conf")->config;
+        $active_tab = $a =~ /^cs-/ ? 'threatintel' : 'firewall';
+    }
+    elsif ($a eq 'frag-on' or $a eq 'frag-off') {
+        ($ok,$m) = CSF2::Config->save_keys("$etc/csf.conf", { IPV6_FRAG_DROP => $a eq 'frag-on' ? '1' : '0' });
+        %cfg = CSF2::Config->loadconfig(file=>"$etc/csf.conf")->config;
+        if ($ok) {
+            my $bin = csf_bin(); my $out = op_run('csf -r', "$bin -r");
+            $ok = ($out =~ /\*ERROR\*/) ? 0 : 1;
+            $m = $ok ? 'IPv6 fragment protection ' . ($a eq 'frag-on' ? 'turned on.' : 'turned off.') : 'Saved, but the reload failed - see the report below.';
+        }
+        $active_tab = 'firewall';
+    }
     elsif ($a eq 'run-selftest'){ ($ok,$m)=run_selftest(); $active_tab='diag'; }
     elsif ($a eq 'saveconfig'){ ($ok,$m) = save_config(); %cfg = CSF2::Config->loadconfig(file=>"$etc/csf.conf")->config; }
     elsif ($a eq 'profile')  { ($ok,$m) = apply_profile($P{name}); %cfg = CSF2::Config->loadconfig(file=>"$etc/csf.conf")->config; }
@@ -635,6 +657,42 @@ sub build_content {
     my $cf_count = CSF2::Cloudflare::count_active($state);
     my $cf_on    = ($cfg{CF_ENABLE} || $cf_count) ? 1 : 0;
 
+    # 2.4: web blocking, IPv6 fragment protection, CrowdSec
+    my $card = sub {
+        my ($title, $pill, $on, $text, $tab, @buttons) = @_;
+        return '<div class="csfx-box"><div class="csfx-cfrow"><div class="csfx-cfbody">'
+             . '<div class="csfx-cftitle">' . $title . ' <span class="csfx-pill ' . ($on ? 'ok' : 'warn') . '">' . $pill . '</span></div>'
+             . '<p class="csfx-muted" style="margin:6px 0 0;font-size:13px">' . $text . '</p></div><div class="csfx-cfact">'
+             . join('', map { '<form method="post" style="margin-top:8px"><input type="hidden" name="tab" value="' . $tab . '">'
+                    . '<button class="csfx-btn ' . $_->[2] . '" name="action" value="' . $_->[0] . '"' . ($_->[3] ? ' data-confirm="' . $_->[3] . '"' : '') . '>' . $_->[1] . '</button></form>' } @buttons)
+             . '</div></div></div>';
+    };
+    my $web_on = $cfg{WEB_BLOCK} ? 1 : 0;
+    my $wst = CSF2::WebBlock::status($var);
+    my $web_card = $card->('Block visitors behind a proxy',
+        $web_on ? ($wst->{count} ? "On &middot; $wst->{count} blocked" : 'On') : 'Off', $web_on,
+        'Behind Cloudflare or another proxy the firewall only sees the proxy. This also refuses your blocked addresses in nginx, or in Apache with ModSecurity, which knows the real visitor.'
+          . ($web_on && $wst->{message} ? ' <br>Last run: ' . esc("$wst->{kind}: $wst->{message}") : ''),
+        'firewall',
+        ($web_on ? (['web-sync', 'Apply now', 'o'], ['web-off', 'Disable', 'r', 'Remove the web server block rules?'])
+                 : (['web-on', 'Enable web blocking', 'b'])));
+    my $frag_on = (!exists $cfg{IPV6_FRAG_DROP} || $cfg{IPV6_FRAG_DROP}) ? 1 : 0;
+    my $frag_card = $card->('IPv6 fragment protection', $frag_on ? 'On' : 'Off', $frag_on,
+        'Drops IPv6 fragments sent to this server before the kernel reassembles them, so the kernel flaw CVE-2026-139281 cannot be used to get past the firewall.',
+        'firewall',
+        ($frag_on ? (['frag-off', 'Disable', 'r', 'Without this, crafted IPv6 fragments may bypass the firewall on unpatched kernels. Turn it off?'])
+                  : (['frag-on', 'Enable', 'b'])));
+    my $cs_on = $cfg{CROWDSEC_ENABLE} ? 1 : 0;
+    my $csst = CSF2::CrowdSec::status($var);
+    my $cs_have = CSF2::CrowdSec::cscli() ? 1 : 0;
+    my $cs_card = $card->('CrowdSec', $cs_on ? 'On' . ($csst->{time} ? " &middot; $csst->{count} decisions" : '') : 'Off', $cs_on,
+        'Block the addresses CrowdSec has banned, in the firewall, in their own sets (never in your deny list).'
+          . ($cs_have ? '' : ' <br><b>CrowdSec is not installed on this server.</b>')
+          . ($cs_on && $csst->{message} && !$csst->{ok} ? ' <br>Last sync: ' . esc($csst->{message}) : ''),
+        'threatintel',
+        ($cs_on ? (['cs-sync', 'Sync now', 'o'], ['cs-off', 'Disable', 'r', 'Stop blocking CrowdSec decisions?'])
+                : $cs_have ? (['cs-on', 'Enable CrowdSec', 'b']) : ()));
+
     # Cloudflare-style cloud mark (inline SVG, brand orange) - labels the integration.
     # Built from overlapping circles + a rounded base so it reads as a clean cloud.
     my $CF_LOGO = '<svg viewBox="0 0 72 44" width="60" height="37" xmlns="http://www.w3.org/2000/svg" aria-label="Cloudflare">'
@@ -950,6 +1008,8 @@ $notices
       </div>
     </div>
   </div>
+  $web_card
+  $frag_card
 </div>
 
 <!-- SECURITY LEVEL -->
@@ -985,6 +1045,11 @@ $notices
       </div>
     </form>
   </div>
+</div>
+
+<!-- CROWDSEC (shown with Threat Intelligence) -->
+<div class="csfx-panel" data-p="threatintel">
+  $cs_card
 </div>
 
 <!-- MALWARE SCAN -->

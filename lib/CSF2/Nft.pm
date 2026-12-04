@@ -19,7 +19,6 @@ package CSF2::Nft;
 use strict;
 use warnings;
 use IPC::Open3;
-use Symbol qw(gensym);
 use CSF2::Ruleset;
 
 our $TABLE_FAMILY = 'inet';
@@ -71,16 +70,18 @@ sub _run {
     push @{ $self->{log} }, [@argv];
     return (0, q{}) if $self->{dry_run};
 
-    my $err = gensym();
+    # One pipe for both streams. With two, reading stdout to the end first hangs
+    # forever once nft writes more than a pipe buffer to stderr (it quotes the
+    # whole offending line, hundreds of KB for a large set).
     my ($wtr, $rdr);
-    my $pid = eval { open3($wtr, $rdr, $err, @argv) };
+    my $pid = eval { open3($wtr, $rdr, undef, @argv) };
     if ($@) { return (255, "exec failed: $@") }
     close $wtr;   # no stdin for these commands
-    my $out  = do { local $/; readline($rdr) };
-    my $eout = do { local $/; readline($err) };
+    my $out = do { local $/; readline($rdr) } // q{};
     waitpid($pid, 0);
     my $code = $? >> 8;
-    return ($code, (($out // q{}) . ($eout // q{})));
+    $out = substr($out, 0, 2000) . " ...\n" if $code && length($out) > 2000;
+    return ($code, $out);
 }
 
 # _run_stdin(\@argv, $stdin) -> (code, output)  - feed a ruleset via stdin.

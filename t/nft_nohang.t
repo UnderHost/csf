@@ -39,4 +39,23 @@ eval {
 alarm 0;
 ok($done, 'large set load completed without hanging') or diag($@);
 
+# Regression (2.4.0): a refused set made nft write hundreds of KB to stderr,
+# which hung CSF while it was still reading stdout.
+my $sh = -x '/bin/sh' ? '/bin/sh' : undef;
+SKIP: {
+    skip 'no /bin/sh', 3 unless $sh;
+    my ($code, $out);
+    eval {
+        local $SIG{ALRM} = sub { die "DEADLOCK\n" };
+        alarm 20;
+        ($code, $out) = CSF2::Nft->new(nft => $sh)->_run($sh, '-c',
+            'i=0; while [ $i -lt 4000 ]; do echo "Error: conflicting intervals specified, a long line of text" >&2; i=$((i+1)); done; exit 1');
+        alarm 0;
+    };
+    alarm 0;
+    ok(defined $code, 'a large error output does not hang') or diag($@);
+    is($code, 1, 'exit code kept');
+    like($out, qr/conflicting intervals/, 'error text kept');
+}
+
 done_testing();
